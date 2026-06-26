@@ -43,10 +43,10 @@
         </td>
         <td>${endpointInfo}</td>
         <td>
-          ${isDefault ? '' : `<button data-act="default" data-id="${p.id}">设为默认</button>`}
+          ${isDefault ? '' : `<button data-act="default" data-id="${escapeHtml(p.id)}">设为默认</button>`}
           ${p.type === 'offline' ? '' : `
-            <button data-act="edit" data-id="${p.id}">编辑</button>
-            <button class="danger" data-act="del" data-id="${p.id}">删除</button>
+            <button data-act="edit" data-id="${escapeHtml(p.id)}">编辑</button>
+            <button class="danger" data-act="del" data-id="${escapeHtml(p.id)}">删除</button>
           `}
         </td>
       `;
