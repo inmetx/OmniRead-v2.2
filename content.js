@@ -363,8 +363,13 @@
     isMutatingFromSelf = true;
     try {
       if (displayMode === 'bilingual') {
-        const oldSpan = parent.querySelector(':scope > [data-translation]');
-        if (oldSpan) oldSpan.remove();
+        // 仅移除当前节点紧邻的译文 span，不误删同父元素下其他文本节点的译文。
+        // 原 querySelector(':scope > [data-translation]') 会匹配到第一个 span，
+        // 在多文本节点结构（如 <p>Hello <a>link</a> world</p>）中会误删前面的译文。
+        const next = node.nextSibling;
+        if (next && next.nodeType === 1 && next.hasAttribute && next.hasAttribute('data-translation')) {
+          next.remove();
+        }
         const span = document.createElement('span');
         span.dataset.translation = '1';
         const langInfo = TranslateProvider.LANG_INFO[TranslateProvider.getTargetLang()];

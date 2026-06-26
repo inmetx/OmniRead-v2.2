@@ -94,6 +94,7 @@
       const miss = [];
       const now = Date.now();
       let expiredFound = false;
+      let hitUpdated = false;       // 命中时更新了 LRU 访问时间，需落盘保留排序
       texts.forEach((t, i) => {
         const k = makeKey(t, providerId, targetLang, sourceLang);
         const e = entries[k];
@@ -106,13 +107,14 @@
             miss.push(i);
           } else {
             e.t = now;                  // 更新访问时间（LRU）
+            hitUpdated = true;
             hit.set(i, e.v);
           }
         } else {
           miss.push(i);
         }
       });
-      if (expiredFound) scheduleWrite();  // 删除也要落盘
+      if (expiredFound || hitUpdated) scheduleWrite();  // 过期删除或 LRU 更新都要落盘
       return { hit, miss };
     },
 
