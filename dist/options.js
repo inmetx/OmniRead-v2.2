@@ -1,4 +1,4 @@
-/* options.js - 配置页逻辑 (v2.1) */
+/* options.js - 配置页逻辑 (v2.2) */
 (() => {
   'use strict';
 

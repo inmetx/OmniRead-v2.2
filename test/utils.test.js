@@ -7,10 +7,9 @@
  * 覆盖：
  *   1. shouldTranslate     - 文本过滤（代码/数据/标识符/自然语言）
  *   2. normalizeBaseURL    - OpenAI baseURL 规范化
- *   3. isRecoverableError  - 错误分类（解析错 vs 网络/鉴权错）
- *   4. isFatalModelError   - 致命错误（401/403/404）
- *   5. makeCacheKey        - 缓存 key 一致性 + 碰撞
- *   6. sanitizeConfig      - 配置校验（去重/补离线/修复 activeId）
+ *   3. isFatalModelError   - 致命错误（401/403/404）
+ *   4. makeCacheKey        - 缓存 key 一致性 + 碰撞
+ *   5. sanitizeConfig      - 配置校验（去重/补离线/修复 activeId）
  * ===================================================================== */
 const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
@@ -160,30 +159,6 @@ describe('normalizeBaseURL', () => {
   });
 });
 
-/* ===================== 3. isRecoverableError ===================== */
-describe('isRecoverableError', () => {
-  test('HTTP 错误 → 不可恢复', () => {
-    assert.equal(U.isRecoverableError(new Error('HTTP 401: unauthorized')), false);
-    assert.equal(U.isRecoverableError(new Error('HTTP 403: forbidden')), false);
-    assert.equal(U.isRecoverableError(new Error('HTTP 404: not found')), false);
-    assert.equal(U.isRecoverableError(new Error('HTTP 429: rate limit')), false);
-    assert.equal(U.isRecoverableError(new Error('HTTP 500: server error')), false);
-  });
-  test('网络错误 → 不可恢复', () => {
-    assert.equal(U.isRecoverableError(new Error('网络请求失败: timeout')), false);
-    assert.equal(U.isRecoverableError(new Error('响应非 JSON: ...')), false);
-    assert.equal(U.isRecoverableError(new Error('响应缺少 choices[0].message.content')), false);
-  });
-  test('JSON 解析错 → 可恢复', () => {
-    assert.equal(U.isRecoverableError(new Error('Unexpected token < in JSON')), true);
-    assert.equal(U.isRecoverableError(new Error('Unexpected end of JSON input')), true);
-  });
-  test('空 error 对象 → 可恢复（默认降级）', () => {
-    assert.equal(U.isRecoverableError(new Error()), true);
-    assert.equal(U.isRecoverableError(null), true);
-    assert.equal(U.isRecoverableError({}), true);
-  });
-});
 
 /* ===================== 4. isFatalModelError ===================== */
 describe('isFatalModelError', () => {

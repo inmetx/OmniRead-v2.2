@@ -1,5 +1,5 @@
 /* =====================================================================
- * utils.js - 纯函数工具集 (v2.1)
+ * utils.js - 纯函数工具集 (v2.2)
  *
  * 设计目的：
  *   - 把核心业务逻辑中的【纯函数】（无 chrome/DOM/window 依赖）集中于此
@@ -28,9 +28,9 @@
    * 纯函数，可单测。 */
   function getScriptRatio(text) {
     const t = text || '';
-    const len = t.length || 1;
-    let cjk = 0, kana = 0, hangul = 0, latin = 0;
+    let cjk = 0, kana = 0, hangul = 0, latin = 0, total = 0;
     for (const ch of t) {
+      total++;
       const cp = ch.codePointAt(0);
       if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) ||
           (cp >= 0x20000 && cp <= 0x2A6DF) || (cp >= 0xF900 && cp <= 0xFAFF)) cjk++;
@@ -38,7 +38,8 @@
       else if (cp >= 0xAC00 && cp <= 0xD7AF) hangul++;
       else if ((cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A)) latin++;
     }
-    return { cjk: cjk / len, kana: kana / len, hangul: hangul / len, latin: latin / len };
+    const denom = total || 1;
+    return { cjk: cjk / denom, kana: kana / denom, hangul: hangul / denom, latin: latin / denom };
   }
 
   function shouldTranslate(text, sourceLang, targetLang) {
@@ -100,21 +101,8 @@
    * 错误分类：判断错误类型以决定降级/中止策略
    * =================================================================== */
 
-  /* 可恢复错误：解析/对齐错（可降级到智能对齐）。
-   * openaiChat 抛的错形如 "HTTP 401: ..." 或 "网络请求失败: ..."；
-   * parseJsonArray 抛的是 JSON.parse 的 "Unexpected token..." 之类。 */
-  function isRecoverableError(err) {
-    const m = (err?.message || '');
-    if (m === 'TRANSLATION_ABORTED') return false;   // 用户取消/页面卸载：不可恢复，直接上抛，不重试
-    if (m.startsWith('HTTP ')) return false;
-    if (m.startsWith('网络请求失败')) return false;
-    if (m.startsWith('响应非 JSON')) return false;
-    if (m.includes('choices[0].message.content')) return false;
-    return true;
-  }
-
   /* 致命模型错误：鉴权/配置类（401/403/404），不应重试。
-   * 供 alignAndFill 的 singleCall 内部使用——遇到立即上抛，不吞成空串。 */
+   * 供 mapWithFatalError 使用——遇致命错误立即上抛，其余项继续。 */
   function isFatalModelError(err) {
     return isFatalHttpError(err);
   }
@@ -195,7 +183,6 @@
     shouldTranslate,
     getScriptRatio,
     normalizeBaseURL,
-    isRecoverableError,
     isFatalModelError,
     isFatalHttpError,
     hashFNV1a,

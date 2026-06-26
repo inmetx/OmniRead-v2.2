@@ -1,5 +1,5 @@
 /* =====================================================================
- * provider.js - 翻译 Provider 抽象层 (v2.1)
+ * provider.js - 翻译 Provider 抽象层 (v2.2)
  *
  * 设计借鉴 vibe-reading："翻译 = 构造 prompt + 调模型"。
  * Provider 差异只在请求构造与响应解析，统一对外接口：
@@ -11,7 +11,8 @@
  *   offline : Chrome 内置 Gemini Nano（离线，保底）
  *   openai  : OpenAI 兼容接口（覆盖 OpenAI/DeepSeek/Ollama/SiliconFlow 等）
  *
- * 两者共享：按目标语言生成的 system prompt、JSON 批量协议、智能对齐补译、单条降级。
+ * v2.2 起采用单条翻译模式：每条文本独立请求，译文与文本一一对应由代码保证。
+ * 并发由 content.js 的 worker 池管理，provider 内部 mapWithFatalError 串行执行。
  * ===================================================================== */
 (() => {
   'use strict';
@@ -137,7 +138,7 @@
   }
 
   /* 错误分类（逻辑在 utils.js，可单测）：
-   *   isRecoverableError：用于判断是否吞错重试（单条模式下逐条非致命错 → 该项留空继续）
+   *   mapWithFatalError 内部：逐条非致命错 → 该项留空 '' 继续执行
    *   isFatalModelError：鉴权/配置类（401/403/404），遇致命错立即上抛不吞空串 */
   const isFatalModelError = (err) => TranslateUtils.isFatalModelError(err);
 

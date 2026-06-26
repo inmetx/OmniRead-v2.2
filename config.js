@@ -1,5 +1,5 @@
 /* =====================================================================
- * config.js - 翻译 provider 配置模型与存取 (v2.1)
+ * config.js - 翻译 provider 配置模型与存取 (v2.2)
  *
  * 设计借鉴 vibe-reading：
  *   - 配置 = providers 数组 + 全局 activeProviderId 字符串引用

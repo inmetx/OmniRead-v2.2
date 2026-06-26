@@ -1,9 +1,9 @@
 /* =====================================================================
- * OmniRead - content script (v2.1)
- *
- * 职责：消息协议、DOM 遍历、写入/还原、observer、竞态锁、并发池、划词浮窗。
- * 翻译调用全部走 window.TranslateProvider / window.TranslateConfig / window.TranslateCache。
- * 默认离线 provider 行为与 v1.6 完全一致（回归不破坏）。
+	 * OmniRead - content script (v2.2)
+	 *
+	 * 职责：消息协议、DOM 遍历、写入/还原、observer、竞态锁、并发池、划词浮窗。
+	 * 翻译调用全部走 window.TranslateProvider / window.TranslateConfig / window.TranslateCache。
+	 * v2.2 起采用单条翻译模式，并发由 8 路 worker 池管理。
  * ===================================================================== */
 (() => {
   'use strict';
@@ -89,8 +89,8 @@
       displayMode = data.displayMode || 'replace';
       try {
         await startTranslation();
-      } catch (e) {
-        notifyPopup('error', { message: e.message });
+      } catch (err) {
+        notifyPopup('error', { message: err.message });
       }
     }
   });
@@ -490,6 +490,12 @@
               }
               console.warn(`[翻译] 批次 ${myIdx + 1} 失败 (w${workerId}):`, err.message);
               stats.failed += nodes.length;
+              /* 非致命错误：逐节点累加失败计数，与空译文路径对齐。
+               * 不加则 nodeFailCount 永远不增长，MAX_FAIL_RETRIES 形同虚设，
+               * 持续失败会被增量扫描无限重试。 */
+              nodes.forEach(node => {
+                nodeFailCount.set(node, (nodeFailCount.get(node) || 0) + 1);
+              });
               notifyPopup('error', { message: `翻译失败: ${err.message}` });
               if (isFatalError(err)) {
                 fatal = true;   // 鉴权类错误，其余批次停止发起新请求
