@@ -27,9 +27,9 @@
   const MAX_FAIL_RETRIES = 2;
 
   const DEFAULTS = {
-    BATCH_SIZE: 15,
+    BATCH_SIZE: 1,           // v2.2 起单条模式：每 worker 一次拿一条文本。并发全部由 CONCURRENCY 管理，避免两层并发叠加触发限流
     DEBOUNCE_MS: 500,
-    CONCURRENCY: 3           // 批次并发数（DeepSeek 等云端引擎用，离线用 1）
+    CONCURRENCY: 8           // 批次并发数（DeepSeek 等云端引擎用，离线用 1）
   };
   let config = { ...DEFAULTS };
 
@@ -39,11 +39,15 @@
   ]);
 
   /* ---------- 启动时载入持久化模式与目标语言 ---------- */
-  chrome.storage.local.get(['displayMode', 'targetLang', 'sourceLang', 'translateShortcut'], (data) => {
+  chrome.storage.local.get(['displayMode', 'targetLang', 'sourceLang', 'translateShortcut', 'perfConfig'], (data) => {
     if (data.displayMode) displayMode = data.displayMode;
     if (data.targetLang) TranslateProvider.setTargetLang(data.targetLang);
     if (data.sourceLang) TranslateProvider.setSourceLang(data.sourceLang);
     if (data.translateShortcut) currentShortcut = data.translateShortcut;
+    /* 性能配置：用户在设置页调的并发数覆盖默认值（云端引擎受益，v2.2 仅保留并发） */
+    if (data.perfConfig) {
+      if (Number.isFinite(data.perfConfig.concurrency)) config.CONCURRENCY = data.perfConfig.concurrency;
+    }
   });
 
   /* ---------- 自定义快捷键 ---------- */
@@ -95,6 +99,7 @@
    * 消息协议
    * ===================================================================== */
   chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    if (sender.id !== chrome.runtime.id) return;   // 仅响应本扩展消息，阻止其他扩展伪造
     if (request.action === 'start_translation') {
       if (request.mode) displayMode = request.mode;
       if (request.targetLang) TranslateProvider.setTargetLang(request.targetLang);
@@ -272,8 +277,15 @@
   /* =====================================================================
    * 遍历与写入
    * ===================================================================== */
-  function collectTextNodes() {
+  function collectTextNodes(viewportOnly = false) {
     const nodes = [];
+    const viewportMargin = 500;   // rootMargin: 预翻译即将进入视口的内容
+    const inViewport = new WeakSet();  // 视口检测缓存（每 parent 一次 getBoundingClientRect）
+    /* 截断容器去重：避免 TreeWalker 对每节点重复调 getComputedStyle。
+     * X/Twitter 推文折叠等场景用样式表设 overflow:hidden + text-overflow:ellipsis，
+     * 内联 style 检查无法覆盖。每个父元素只调一次 computed style。 */
+    const truncatedAncestors = new WeakSet();
+    const checkedAncestors = new WeakSet();
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         const text = node.textContent.trim();
@@ -291,10 +303,46 @@
         if (fails > MAX_FAIL_RETRIES) return NodeFilter.FILTER_REJECT;
         const parent = node.parentElement;
         if (!parent) return NodeFilter.FILTER_REJECT;
+        /* 隐藏/截断内容：不翻译。翻译替换 textContent 会破坏 CSS truncation 布局
+         * （如 X 推文 overflow:hidden+line-clamp），导致折叠内容溢出到按钮区域。 */
+        if (parent.closest('[aria-hidden="true"]')) return NodeFilter.FILTER_REJECT;
+        /* 仅真正不可见的元素跳过（display:none / visibility:hidden）。
+         * v2.x 不再过滤 CSS 截断容器（overflow:hidden+line-clamp/ellipsis）——
+         * 单条模式已根治批量错位，且 CSS 截断本身会裁剪过长译文，不会溢出不破坏布局。
+         * 移除后广告推文和引用推文（常被 CSS 截断）可以正常翻译。 */
+        let el = parent;
+        for (let i = 0; i < 5 && el; i++, el = el.parentElement) {
+          if (truncatedAncestors.has(el)) return NodeFilter.FILTER_REJECT;
+          if (checkedAncestors.has(el)) continue;
+          const cs = getComputedStyle(el);
+          checkedAncestors.add(el);
+          if (cs.display === 'none' || cs.visibility === 'hidden') {
+            truncatedAncestors.add(el);
+            return NodeFilter.FILTER_REJECT;
+          }
+        }
+        /* 跳过纯交互按钮（非推文内容容器）：仅匹配按钮标签本身，不匹配包含文本的父容器 */
         const tag = parent.tagName?.toLowerCase();
+        if (tag === 'button') {
+          return NodeFilter.FILTER_REJECT;
+        }
+        /* Twitter/X 推文操作栏（点赞/转发/回复）：仅匹配特定交互元素的 data-testid，
+         * 不用通配 [role="button"][data-testid] —— 推文卡片本身可能也是可点击的。 */
+        if (parent.closest('[data-testid="like"], [data-testid="retweet"], [data-testid="reply"], [data-testid="tweetTextarea_0"]')) {
+          return NodeFilter.FILTER_REJECT;
+        }
         if (SKIP_TAGS.has(tag)) return NodeFilter.FILTER_REJECT;
         if (parent.closest('[contenteditable="true"]')) return NodeFilter.FILTER_REJECT;
-        if (!TranslateUtils.shouldTranslate(text, TranslateProvider.getSourceLang())) return NodeFilter.FILTER_REJECT;
+        if (!TranslateUtils.shouldTranslate(text, TranslateProvider.getSourceLang(), TranslateProvider.getTargetLang())) return NodeFilter.FILTER_REJECT;
+        /* 视口过滤：首次翻译仅处理可见区域内容（减少 token 消耗）。
+         * 用 WeakSet 缓存 getBoundingClientRect 结果，同 parent 只调一次。 */
+        if (viewportOnly && !inViewport.has(parent)) {
+          const rect = parent.getBoundingClientRect();
+          if (rect.bottom < -viewportMargin || rect.top > window.innerHeight + viewportMargin) {
+            return NodeFilter.FILTER_REJECT;
+          }
+          inViewport.add(parent);
+        }
         return NodeFilter.FILTER_ACCEPT;
       }
     });
@@ -339,7 +387,7 @@
    *
    * 并发模型：固定并发池。
    *   - 离线引擎（Gemini Nano）：CONCURRENCY 实际取 1（本地算力串行，并发无收益且可能 OOM）
-   *   - 云端引擎（DeepSeek/OpenAI 等）：CONCURRENCY=3，3 批同时发，谁完成谁领下一批
+   *   - 云端引擎（DeepSeek/OpenAI 等）：CONCURRENCY=8（可配置），8 路并发，谁完成谁领下一条（v2.2 单条模式）
    *   - DOM 写入无竞争：每批节点互不重叠，applyTranslation 各自独立
    *   - 取消：worker 每轮检查 isTranslationActive，停止立即生效
    *   - 致命错误（401/403/404）：设置 fatal 标志，剩余 worker 不再发起新请求
@@ -360,7 +408,7 @@
       if (observer) observer.disconnect();
 
       try {
-        const textNodes = collectTextNodes();
+        const textNodes = collectTextNodes(!isIncremental);   // 首次翻译仅视口内，增量全量
         stats.total = textNodes.length;
         const isOffline = activeProvider?.type === 'offline';
         console.log(`[翻译] 待翻译 ${textNodes.length} 个节点，引擎=${activeProvider?.name}(${activeProvider?.type})，模式=${displayMode}，并发=${isOffline ? 1 : config.CONCURRENCY}`);
@@ -388,6 +436,30 @@
         let nextBatchIdx = 0;
         let fatal = false;
 
+        /* 批量 DOM 写入缓冲区：避免 8 worker 分别写导致频繁重排。
+         * requestIdleCallback 在浏览器空闲时一次性写入，timeout 100ms 保证不长期滞留。 */
+        const writeBuffer = [];
+        const flushWrites = () => {
+          while (writeBuffer.length) {
+            const w = writeBuffer.shift();
+            if (w.ok) {
+              applyTranslation(w.node, w.translation);
+              translatedNodes.add(w.node);
+              nodeLastText.set(w.node, w.originalText);
+              stats.translated++;
+            } else {
+              nodeFailCount.set(w.node, (nodeFailCount.get(w.node) || 0) + 1);
+              stats.failed++;
+            }
+          }
+        };
+        const scheduleFlush = () => {
+          if (writeBuffer.length >= 8) flushWrites();   // 阈值：积满 8 条立即写入
+          else if (typeof requestIdleCallback !== 'undefined') {
+            requestIdleCallback(flushWrites, { timeout: 100 });
+          }
+        };
+
         async function worker(workerId) {
           while (true) {
             if (!isTranslationActive) return;
@@ -404,17 +476,12 @@
               nodes.forEach((node, idx) => {
                 const t = translations[idx];
                 if (t && t.trim()) {
-                  applyTranslation(node, t.trim());
-                  translatedNodes.add(node);
-                  nodeLastText.set(node, texts[idx]);   // 记录处理时的原文，用于检测复用
-                  stats.translated++;
+                  writeBuffer.push({ node, translation: t.trim(), originalText: texts[idx], ok: true });
                 } else {
-                  translatedNodes.add(node);
-                  nodeLastText.set(node, texts[idx]);
-                  nodeFailCount.set(node, (nodeFailCount.get(node) || 0) + 1);
-                  stats.failed++;
+                  writeBuffer.push({ node, originalText: texts[idx], ok: false });
                 }
               });
+              scheduleFlush();
             } catch (err) {
               // 用户主动取消（abort）：静默停止，不计失败、不弹错
               if (err.message === 'TRANSLATION_ABORTED') {
@@ -437,6 +504,7 @@
         const workers = [];
         for (let w = 0; w < concurrency; w++) workers.push(worker(w + 1));
         await Promise.all(workers);
+        flushWrites();   // 确保残留写入（如有刷入 throttle 未触发的条目）
 
         console.log(`[翻译] 完成: 成功 ${stats.translated}, 失败 ${stats.failed}, 共 ${stats.total}`);
         if (stats.failed > 0) notifyPopup('warn', { message: `部分内容翻译失败（${stats.failed} 条）` });

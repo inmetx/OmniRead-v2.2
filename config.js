@@ -18,25 +18,13 @@
   /* 离线 provider 的固定 id（不可删除，作为保底） */
   const OFFLINE_PROVIDER_ID = 'offline-default';
 
-  /* 默认配置：离线 + Google + Bing 作为内置保底 */
-  const DEFAULT_CONFIG = {
+/* 默认配置：离线作为内置保底 */
+const DEFAULT_CONFIG = {
     providers: [
       {
         id: OFFLINE_PROVIDER_ID,
         type: 'offline',
         name: '离线 (Gemini Nano)',
-        enabled: true
-      },
-      {
-        id: 'google-free',
-        type: 'google',
-        name: 'Google Translate (免费)',
-        enabled: true
-      },
-      {
-        id: 'bing-free',
-        type: 'bing',
-        name: 'Microsoft Bing (免费)',
         enabled: true
       }
     ],
@@ -48,10 +36,28 @@
   function sanitizeConfig(raw) { return TranslateUtils.sanitizeConfig(raw); }
 
   /* ---------- Promise 化的 storage ---------- */
+  /* 一次性迁移：删除已废弃的 Google/Bing 免费引擎残留配置。
+   * sanitizeConfig 只会“补”内置项，不会“删”多余项，因此老用户 storage 里
+   * 残留的 google-free / bing-free 需在此主动过滤，否则会指向已删除的代码。
+   * 幂等：无残留时不触发写入。 */
+  function migrateLegacyConfig(raw) {
+    if (!raw || typeof raw !== 'object') return raw;
+    if (!Array.isArray(raw.providers)) return raw;
+    const filtered = raw.providers.filter(p => p && p.type !== 'google' && p.type !== 'bing');
+    if (filtered.length === raw.providers.length) return raw;  // 无残留
+    raw.providers = filtered;
+    /* 若激活的正是被删引擎，回退到离线保底 */
+    if (raw.activeProviderId && !filtered.some(p => p.id === raw.activeProviderId)) {
+      raw.activeProviderId = OFFLINE_PROVIDER_ID;
+    }
+    chrome.storage.local.set({ [STORAGE_KEY]: sanitizeConfig(raw) }, () => { /* 静默 */ });
+    return raw;
+  }
+
   function getStored() {
     return new Promise((resolve) => {
       chrome.storage.local.get(STORAGE_KEY, (data) => {
-        resolve(sanitizeConfig(data[STORAGE_KEY]));
+        resolve(sanitizeConfig(migrateLegacyConfig(data[STORAGE_KEY])));
       });
     });
   }

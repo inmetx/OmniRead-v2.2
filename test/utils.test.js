@@ -46,11 +46,10 @@ describe('shouldTranslate', () => {
     assert.equal(U.shouldTranslate('$1,234.56'), false);
     assert.equal(U.shouldTranslate('100.00'), false);
   });
-  test('代币/股票代码 → false', () => {
-    assert.equal(U.shouldTranslate('ETH'), false);
-    assert.equal(U.shouldTranslate('USDC'), false);
-    assert.equal(U.shouldTranslate('WBTC'), false);
-    assert.equal(U.shouldTranslate('AAPL'), false);
+  test('纯大写短词 → true（v2.x 放宽：社交媒体语境下是正常内容）', () => {
+    assert.equal(U.shouldTranslate('ETH'), true);     // 不再过滤，交给模型判断
+    assert.equal(U.shouldTranslate('GOD'), true);
+    assert.equal(U.shouldTranslate('LOL'), true);
   });
 
   // 不应翻译 - 标识符
@@ -62,9 +61,9 @@ describe('shouldTranslate', () => {
     assert.equal(U.shouldTranslate('useState'), false);
     assert.equal(U.shouldTranslate('getElementById'), false);
   });
-  test('全大写常量 → false', () => {
-    assert.equal(U.shouldTranslate('MAX_BATCHES_PER_SESSION'), false);
-    assert.equal(U.shouldTranslate('API_KEY'), false);
+  test('全大写常量 → true（v2.x 放宽：社交媒体全大写是常见表达）', () => {
+    assert.equal(U.shouldTranslate('MAX_BATCHES_PER_SESSION'), true);   // 不再过滤
+    assert.equal(U.shouldTranslate('API_KEY'), true);
   });
   test('URL/邮箱 → false', () => {
     assert.equal(U.shouldTranslate('https://example.com'), false);
@@ -82,9 +81,9 @@ describe('shouldTranslate', () => {
     assert.equal(U.shouldTranslate('99.9%'), false);
   });
   test('过短文本 → false', () => {
-    assert.equal(U.shouldTranslate('Hi'), false);
     assert.equal(U.shouldTranslate(''), false);
     assert.equal(U.shouldTranslate('A'), false);
+    assert.equal(U.shouldTranslate('Hi'), true);   // 2 字符值得翻译（v2.x 放宽：社交媒体语境）
   });
 
   // 空值健壮性
@@ -92,6 +91,45 @@ describe('shouldTranslate', () => {
     assert.equal(U.shouldTranslate(null), false);
     assert.equal(U.shouldTranslate(undefined), false);
     assert.equal(U.shouldTranslate(123), false);
+  });
+  // 语言预检测：targetLang 参数
+  test('CJK 为主 + targetLang=zh → false（已是中文，省 token）', () => {
+    assert.equal(U.shouldTranslate('这是一段中文文本', 'auto', 'zh'), false);
+    assert.equal(U.shouldTranslate('Hello World', 'auto', 'zh'), true);
+  });
+  test('拉丁为主 + targetLang=en → false（已是英文）', () => {
+    assert.equal(U.shouldTranslate('This is a sentence about programming', 'auto', 'en'), false);
+    assert.equal(U.shouldTranslate('これは日本語です', 'auto', 'en'), true);
+  });
+  test('无 targetLang → 不做预检测（兼容旧调用）', () => {
+    assert.equal(U.shouldTranslate('这是一段中文文本', 'auto'), true);   // 无 targetLang，不做预判
+    assert.equal(U.shouldTranslate('Hello World', 'auto'), true);
+  });
+});
+
+/* ===================== 2a. getScriptRatio ===================== */
+describe('getScriptRatio', () => {
+  test('纯 CJK → cjk ~ 1', () => {
+    const r = U.getScriptRatio('中文文本测试');
+    assert.ok(r.cjk > 0.9);
+    assert.equal(r.latin, 0);
+  });
+  test('纯拉丁 → latin ~ 1', () => {
+    const r = U.getScriptRatio('Hello World');
+    assert.ok(r.latin > 0.9);
+    assert.equal(r.cjk, 0);
+  });
+  test('混合 → 各比例正确', () => {
+    const r = U.getScriptRatio('你好 World');
+    assert.ok(r.cjk > 0.2 && r.cjk < 0.6);
+    assert.ok(r.latin > 0.4 && r.latin < 0.8);
+  });
+  test('空字符串 → 全 0', () => {
+    const r = U.getScriptRatio('');
+    assert.equal(r.cjk, 0);
+    assert.equal(r.latin, 0);
+    assert.equal(r.kana, 0);
+    assert.equal(r.hangul, 0);
   });
 });
 
@@ -218,19 +256,15 @@ describe('makeCacheKey', () => {
 describe('sanitizeConfig', () => {
   test('空配置 → 补默认内置 providers', () => {
     const r = U.sanitizeConfig({});
-    assert.ok(r.providers.length >= 3);
+    assert.ok(r.providers.length >= 1);
     const ids = r.providers.map(p => p.id);
     assert.ok(ids.includes(U.OFFLINE_PROVIDER_ID));
-    assert.ok(ids.includes('google-free'));
-    assert.ok(ids.includes('bing-free'));
     assert.equal(r.activeProviderId, U.OFFLINE_PROVIDER_ID);
   });
   test('null/非对象 → 补默认内置 providers', () => {
     const r = U.sanitizeConfig(null);
     const ids = r.providers.map(p => p.id);
     assert.ok(ids.includes(U.OFFLINE_PROVIDER_ID));
-    assert.ok(ids.includes('google-free'));
-    assert.ok(ids.includes('bing-free'));
   });
   test('过滤非法 provider（缺字段）', () => {
     const r = U.sanitizeConfig({
@@ -242,13 +276,10 @@ describe('sanitizeConfig', () => {
       ],
       activeProviderId: 'offline-default'
     });
-    // 3 built-in (offline, google, bing) + 1 valid offline from input
-    // but input offline duplicates built-in, so deduped → 3 built-in
+    // 1 built-in (offline) + input offline duplicates it → deduped → 1 built-in
     const ids = r.providers.map(p => p.id);
     assert.ok(ids.includes('offline-default'));
-    assert.ok(ids.includes('google-free'));
-    assert.ok(ids.includes('bing-free'));
-    assert.equal(r.providers.length, 3);
+    assert.equal(r.providers.length, 1);
   });
   test('去重（相同 id 只留一个）', () => {
     const r = U.sanitizeConfig({
@@ -259,8 +290,8 @@ describe('sanitizeConfig', () => {
       ],
       activeProviderId: 'p1'
     });
-    // 3 built-in (offline, google, bing) + 1 valid openai, deduped offline → 4
-    assert.equal(r.providers.length, 4);
+    // 1 built-in (offline) + 1 valid openai → 2
+    assert.equal(r.providers.length, 2);
   });
   test('activeProviderId 指向不存在的 provider → 回退离线', () => {
     const r = U.sanitizeConfig({
@@ -277,8 +308,8 @@ describe('sanitizeConfig', () => {
       ],
       activeProviderId: 'ds'
     });
-    // 3 built-in + 1 openai → 4
-    assert.equal(r.providers.length, 4);
+    // 1 built-in (offline) + 1 openai → 2
+    assert.equal(r.providers.length, 2);
     assert.equal(r.activeProviderId, 'ds');
   });
 });
@@ -287,12 +318,6 @@ describe('sanitizeConfig', () => {
 describe('validateProvider', () => {
   test('合法 offline → null', () => {
     assert.equal(U.validateProvider({ id: 'x', type: 'offline', name: 'n' }), null);
-  });
-  test('合法 google → null', () => {
-    assert.equal(U.validateProvider({ id: 'x', type: 'google', name: 'n' }), null);
-  });
-  test('合法 bing → null', () => {
-    assert.equal(U.validateProvider({ id: 'x', type: 'bing', name: 'n' }), null);
   });
   test('合法 openai → null', () => {
     assert.equal(U.validateProvider({ id: 'x', type: 'openai', name: 'n', baseURL: 'https://x.com', model: 'm' }), null);

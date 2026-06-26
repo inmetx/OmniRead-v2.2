@@ -31,10 +31,6 @@
 
       const endpointInfo = p.type === 'offline'
         ? '<span class="mono">Chrome 内置 Gemini Nano</span>'
-        : p.type === 'google'
-        ? '<span class="mono">免费 · 无需 API Key</span>'
-        : p.type === 'bing'
-        ? '<span class="mono">免费 · 无需 API Key</span>'
         : `<span class="mono">${escapeHtml(p.baseURL || '')}<br>${escapeHtml(p.model || '')}</span>`;
 
       tr.innerHTML = `
@@ -43,12 +39,12 @@
           ${isDefault ? '<span class="badge badge--default">默认</span>' : ''}
         </td>
         <td>
-          <span class="badge badge--${p.type}">${p.type === 'offline' ? '离线' : p.type === 'google' ? 'Google 免费' : p.type === 'bing' ? 'Bing 免费' : 'OpenAI 兼容'}</span>
+          <span class="badge badge--${p.type}">${p.type === 'offline' ? '离线' : 'OpenAI 兼容'}</span>
         </td>
         <td>${endpointInfo}</td>
         <td>
           ${isDefault ? '' : `<button data-act="default" data-id="${p.id}">设为默认</button>`}
-          ${p.type === 'offline' || p.type === 'google' || p.type === 'bing' ? '' : `
+          ${p.type === 'offline' ? '' : `
             <button data-act="edit" data-id="${p.id}">编辑</button>
             <button class="danger" data-act="del" data-id="${p.id}">删除</button>
           `}
@@ -263,8 +259,41 @@
     setTimeout(() => { shortcutMsg.textContent = ''; }, 2000);
   });
 
+  /* ---------- 性能设置（云端引擎的并发数，离线不受影响） ---------- */
+  const concurrencyInput = document.getElementById('concurrencyInput');
+  const savePerfBtn = document.getElementById('savePerfBtn');
+  const resetPerfBtn = document.getElementById('resetPerfBtn');
+  const perfMsg = document.getElementById('perfMsg');
+  const PERF_DEFAULTS = { concurrency: 8 };
+
+  async function loadPerf() {
+    const data = await chrome.storage.local.get('perfConfig');
+    const cfg = data.perfConfig || {};
+    concurrencyInput.value = Number.isFinite(cfg.concurrency) ? cfg.concurrency : PERF_DEFAULTS.concurrency;
+  }
+
+  savePerfBtn.addEventListener('click', async () => {
+    const concurrency = parseInt(concurrencyInput.value, 10);
+    if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 16) {
+      perfMsg.textContent = '并发数需为 1-16 的整数'; perfMsg.style.color = '#dc3545'; return;
+    }
+    await chrome.storage.local.set({ perfConfig: { concurrency } });
+    perfMsg.textContent = '已保存，刷新页面后生效';
+    perfMsg.style.color = '#166534';
+    setTimeout(() => { perfMsg.textContent = ''; }, 2000);
+  });
+
+  resetPerfBtn.addEventListener('click', async () => {
+    concurrencyInput.value = PERF_DEFAULTS.concurrency;
+    await chrome.storage.local.set({ perfConfig: { ...PERF_DEFAULTS } });
+    perfMsg.textContent = '已恢复默认';
+    perfMsg.style.color = '#166534';
+    setTimeout(() => { perfMsg.textContent = ''; }, 2000);
+  });
+
   /* ---------- 初始化 ---------- */
   render();
   refreshCacheCount();
   loadShortcut();
+  loadPerf();
 })();

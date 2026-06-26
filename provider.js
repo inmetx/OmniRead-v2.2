@@ -98,9 +98,6 @@
       '4. 输入中的数字、URL、邮箱、代码标识符、代币符号原样保留。',
       punctuationRule,
       '',
-      '【批量模式】',
-      '当用户要求输出 JSON 数组时：输出严格 JSON，每个元素是一条纯译文，顺序与输入一一对应，不得合并、拆分、遗漏或新增。',
-      '',
       ...terminology,
       '【风格】',
       '- 自然流畅的目标语言书面语，符合该语言表达习惯，不逐字死译。',
@@ -111,27 +108,12 @@
   function getSystemPrompt() { return buildSystemPrompt(currentTargetLang, currentSourceLang); }
 
   /* ===================================================================
-   * 共享：JSON 批量 prompt 构造与解析（按当前 targetLang）
+   * 共享：单条 prompt 构造与结果清洗（按当前 targetLang）
+   *
+   * v2.2 起：废弃"一次发 N 条、要求返回等长 JSON 数组"的批量协议——模型偶尔
+   * 合并/漏译条目会导致译文按位置错填到错误的 DOM 节点。改为每条文本独立请求，
+   * 译文与文本的一一对应由代码保证，不依赖模型守序。并发由 content.js 的 worker 池管理。
    * =================================================================== */
-  function buildBatchPrompt(texts) {
-    const n = texts.length;
-    const targetName = getTargetName();
-    const srcName = getSourceName();
-    const srcPrefix = currentSourceLang === 'auto'
-      ? '请判断以下文本的源语言'
-      : `请把下面每一行${srcName}文本`;
-    const indexed = texts.map((t, i) => `${i + 1}. ${t}`).join('\n');
-    return (
-      `${srcPrefix}翻译成${targetName}，输出一个 JSON 字符串数组。\n` +
-      `要求：\n` +
-      `- 数组长度必须等于输入行数（${n}），顺序一一对应\n` +
-      `- 每个元素只能是纯译文，禁止包含英文、编号、引号转义之外的标点\n` +
-      `- 不要合并、拆分、遗漏、新增任何条目\n` +
-      `- 只输出 JSON 数组本身，不要代码块标记、注释或任何额外文字\n\n` +
-      `${indexed}`
-    );
-  }
-
   function stripCodeFence(s) {
     let c = s.trim();
     if (c.startsWith('```json')) c = c.slice(7);
@@ -140,13 +122,8 @@
     return c.trim();
   }
 
-  function parseJsonArray(raw) {
-    const parsed = JSON.parse(stripCodeFence(raw));
-    const arr = Array.isArray(parsed) ? parsed : Object.values(parsed);
-    return arr.map(x => String(x ?? '').trim());
-  }
-
-  /* 单条 prompt 与单条结果清洗（去引号包裹） */
+  /* 单条 prompt 构造与单条结果清洗（去引号包裹）。
+   * 单条模式下每条文本独立请求，prompt 简洁直接。 */
   function buildSinglePrompt(t) {
     const targetName = getTargetName();
     const srcName = getSourceName();
@@ -160,44 +137,58 @@
   }
 
   /* 错误分类（逻辑在 utils.js，可单测）：
-   *   isRecoverableError：解析/对齐错可降级；网络/鉴权错不可恢复
-   *   isFatalModelError：鉴权/配置类（401/403/404），alignAndFill 遇到立即上抛不吞空串 */
-  const isRecoverableError = (err) => TranslateUtils.isRecoverableError(err);
+   *   isRecoverableError：用于判断是否吞错重试（单条模式下逐条非致命错 → 该项留空继续）
+   *   isFatalModelError：鉴权/配置类（401/403/404），遇致命错立即上抛不吞空串 */
   const isFatalModelError = (err) => TranslateUtils.isFatalModelError(err);
 
-  /* 智能对齐补译：arr 与期望 n 不等时，前段采纳、末段补译。
-   * singleCall = async (text) => string，由具体 provider 提供。
-   * M2：singleCall 遇致命错误（401/403/404）立即上抛，避免剩余条目白跑。 */
-  async function alignAndFill(arr, texts, singleCall) {
-    const n = texts.length;
-    if (arr && arr.length === n) return arr;
+  /* 逐条/并发执行 singleCall，遇致命错误（401/403/404）或用户取消（abort）立即上抛，
+   * 其余非致命项用 '' 填充。返回与 items 同序的结果数组。
+   *
+   * concurrency 默认 1（串行）——并发由 content.js 的 worker 池统一管理，避免两层并发
+   * 叠加触发 API 限流。传 >1 时走 worker 池并发（保留能力，当前未用）。
+   *
+   * 单条模式下译文与文本的一一对应由本函数的 index 保持保证，不依赖模型守序，
+   * 从根本上消除批量协议的错位 bug。 */
+  async function mapWithFatalError(items, singleCall, concurrency = 1) {
+    const results = new Array(items.length).fill('');
+    if (items.length === 0) return results;
 
-    // 差异过大 → 全量逐条降级
-    if (!arr || arr.length < Math.ceil(n / 2)) {
-      if (arr) console.warn(`[翻译] 数量差异过大(期望${n}/得到${arr.length})，全量逐条降级`);
-      const out = [];
-      for (const t of texts) {
-        try { out.push(await singleCall(t)); }
-        catch (e) {
-          if (isFatalModelError(e) || e.message === 'TRANSLATION_ABORTED') throw e;  // 致命错/取消立即上抛
-          out.push('');
+    if (concurrency <= 1) {
+      // 串行：逐条执行，遇致命错/取消立即上抛（不填充后续）
+      for (let i = 0; i < items.length; i++) {
+        try {
+          results[i] = await singleCall(items[i]);
+        } catch (e) {
+          if (e.message === 'TRANSLATION_ABORTED' || isFatalModelError(e)) throw e;
+          // 非致命错：该项留空 ''，继续下一条
         }
       }
-      return out;
+      return results;
     }
 
-    // 轻微偏差 → 前 trusted 条采纳，末段补译
-    const trusted = Math.max(0, Math.min(arr.length, n) - 1);
-    const out = arr.slice(0, trusted);
-    console.warn(`[翻译] 智能对齐: 采纳前 ${trusted} 条，从第 ${trusted + 1} 条起补译 ${n - trusted} 条`);
-    for (let i = trusted; i < n; i++) {
-      try { out.push(await singleCall(texts[i])); }
-      catch (e) {
-        if (isFatalModelError(e) || e.message === 'TRANSLATION_ABORTED') throw e;  // 致命错/取消立即上抛
-        out.push('');
+    // 并发（worker 池，保留能力）
+    let fatal = null;
+    let cursor = 0;
+    const worker = async () => {
+      while (!fatal) {
+        const i = cursor++;
+        if (i >= items.length) return;
+        try {
+          results[i] = await singleCall(items[i]);
+        } catch (e) {
+          if (e.message === 'TRANSLATION_ABORTED' || isFatalModelError(e)) {
+            fatal = e;
+            return;
+          }
+          // 非致命错：该项留空 ''
+        }
       }
-    }
-    return out;
+    };
+    const workers = [];
+    for (let w = 0; w < Math.min(concurrency, items.length); w++) workers.push(worker());
+    await Promise.all(workers);
+    if (fatal) throw fatal;
+    return results;
   }
 
   /* ===================================================================
@@ -205,7 +196,7 @@
    * =================================================================== */
   let offlineSession = null;
   let offlineSessionBatchCount = 0;
-  const OFFLINE_MAX_BATCHES = 3;
+  const OFFLINE_MAX_BATCHES = 20;  // 单条模式下每条文本 +1，设 20 让 session 复用更多次再重建
 
   const OfflineProvider = {
     async checkAvailability() {
@@ -241,19 +232,10 @@
     },
 
     async translateTexts(texts) {
-      // 批量
-      let arr = null;
-      try {
-        const raw = await this._call(buildBatchPrompt(texts));
-        arr = parseJsonArray(raw);
-      } catch (e) {
-        console.warn('[翻译][离线] 批量失败:', e.message);
-      }
-      // 单条
+      // 单条模式：逐条翻译，译文与文本一一对应由代码保证。
+      // 并发由 content.js 的 worker 池管理（离线引擎 concurrency=1），此处串行执行。
       const singleCall = async (t) => cleanSingle(await this._call(buildSinglePrompt(t)));
-      // 完美对齐直接返回，否则智能对齐补译
-      if (arr && arr.length === texts.length) return arr;
-      return alignAndFill(arr, texts, singleCall);
+      return mapWithFatalError(texts, singleCall);
     },
 
     destroy() {
@@ -269,48 +251,81 @@
   /* URL 规范化（逻辑在 utils.js，可单测） */
   const normalizeBaseURL = (baseURL) => TranslateUtils.normalizeBaseURL(baseURL);
 
+  /* 判断异常是否源于"取消"（用户 stop / 页面卸载）。
+   * fetch 本身 abort 抛 AbortError；但若 fetch 已返回、在 resp.json()/resp.text()
+   * 读取响应体阶段被打断，抛的是 "The user aborted a request"（非 AbortError 类型）。
+   * 这类都应转成 TRANSLATION_ABORTED 静默处理，而非当成失败 + 弹错。
+   * 注意：不设请求超时——DeepSeek 等模型处理 10 条批次常需 30-50s，设超时会误杀
+   * 本会成功的请求并触发重试，反而更慢。取消的正确来源是上层传入的 signal。 */
+  function isAbortion(e, signal) {
+    if (e?.name === 'AbortError' || e?.name === 'TimeoutError') return true;
+    if (signal?.aborted) return true;
+    const m = e?.message || '';
+    return /abort/i.test(m);   // "The user aborted a request" 等
+  }
+
   async function openaiChat(messages, providerConfig, signal) {
     const baseURL = normalizeBaseURL(providerConfig.baseURL);
     const url = `${baseURL}/chat/completions`;
+    /* 单条模式：每次只译一条文本，输入短。max_tokens 用固定值足够
+     * （单条译文不会超长，无需按输入规模动态估算）。 */
     const body = {
       model: providerConfig.model,
       messages,
       temperature: typeof providerConfig.temperature === 'number' ? providerConfig.temperature : 0.1,
+      max_tokens: 2048,
       stream: false
     };
     const headers = { 'Content-Type': 'application/json' };
     if (providerConfig.apiKey) headers['Authorization'] = `Bearer ${providerConfig.apiKey}`;
 
+    /* 超时控制：60 秒。用 AbortSignal.timeout()（Chrome 116+）与外部 signal 合并。
+     * signal 可能为 undefined（如 checkAvailability 探测调用），需防御性处理。 */
+    const REQUEST_TIMEOUT_MS = 60000;
+    const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    const combinedSignal = signal
+      ? (AbortSignal.any ? AbortSignal.any([signal, timeoutSignal]) : signal)
+      : timeoutSignal;
+
     const doFetch = () => fetch(url, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
-      signal
+      signal: combinedSignal
     });
 
+    /* 重试策略：429/5xx 用指数退避重试，最多 2 次（800ms → 1600ms）。
+     * 每次重试前若上层已 abort 则不再重试。 */
+    const RETRY_STATUSES = new Set([429, 500, 502, 503, 504]);
+    const backoff = [800, 1600];
     let resp;
-    try {
-      resp = await doFetch();
-    } catch (e) {
-      // 用户主动取消（abort）：抛专门的取消错误，上层据此静默处理，不计入失败
-      if (e.name === 'AbortError') throw new Error('TRANSLATION_ABORTED');
-      throw new Error(`网络请求失败: ${e.message}`);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        resp = await doFetch();
+      } catch (e) {
+        if (isAbortion(e, signal)) throw new Error('TRANSLATION_ABORTED');
+        throw new Error(`网络请求失败: ${e.message}`);
+      }
+      if (resp.ok || !RETRY_STATUSES.has(resp.status)) break;       // 成功或不可重试状态 → 跳出
+      if (attempt >= backoff.length) break;                          // 已达重试上限 → 跳出
+      if (signal?.aborted) throw new Error('TRANSLATION_ABORTED');   // 已取消，不重试
+      console.warn(`[翻译][OpenAI] ${resp.status}，${backoff[attempt]}ms 后重试`);
+      await new Promise(r => setTimeout(r, backoff[attempt]));
     }
-    // 429 限流：指数退避重试 1 次
-    if (resp.status === 429) {
-      console.warn('[翻译][OpenAI] 429 限流，1.5s 后重试一次');
-      await new Promise(r => setTimeout(r, 1500));
-      resp = await doFetch();
-    }
+
     if (!resp.ok) {
       let detail = '';
-      try { detail = (await resp.text()).slice(0, 300); } catch {}
-      throw new Error(`HTTP ${resp.status}: ${detail || resp.statusText}`);
+      try { detail = (await resp.text()).slice(0, 300); }
+      catch (e) { if (isAbortion(e, signal)) throw new Error('TRANSLATION_ABORTED'); }
+      if (detail) console.warn(`[翻译][OpenAI] HTTP ${resp.status}: ${detail}`);
+      throw new Error(`HTTP ${resp.status}: ${resp.statusText}`);
     }
     let data;
     try {
       data = await resp.json();
     } catch (e) {
+      // 读取响应体阶段被打断（动态页面常见）：转取消，不当"响应非 JSON"失败
+      if (isAbortion(e, signal)) throw new Error('TRANSLATION_ABORTED');
       throw new Error(`响应非 JSON: ${e.message}`);
     }
     const content = data?.choices?.[0]?.message?.content;
@@ -344,252 +359,15 @@
     },
 
     async translateTexts(texts, providerConfig, signal) {
-      // 批量
-      let arr = null;
-      try {
-        const raw = await this._call(buildBatchPrompt(texts), providerConfig, signal);
-        arr = parseJsonArray(raw);
-      } catch (e) {
-        // 仅解析错（JSON 格式/数量不符）才降级；网络/鉴权错直接上抛
-        if (isRecoverableError(e)) {
-          console.warn('[翻译][OpenAI] 批量解析失败，降级智能对齐:', e.message);
-        } else {
-          throw e;
-        }
-      }
-      // 单条
+      // 单条模式：逐条翻译，译文与文本一一对应由代码保证（不依赖模型守序）。
+      // 并发由 content.js 的 worker 池管理，此处串行执行。
+      // 单条请求每条独立 fetch，配合 abort/retry/超时处理在 openaiChat 内完成。
       const singleCall = async (t) =>
         cleanSingle(await this._call(buildSinglePrompt(t), providerConfig, signal));
-      if (arr && arr.length === texts.length) return arr;
-      return alignAndFill(arr, texts, singleCall);
+      return mapWithFatalError(texts, singleCall);
     },
 
     destroy() { /* 无状态，无需清理 */ }
-  };
-
-  /* ===================================================================
-   * Google Translate（免费，无需 API Key）
-   *
-   * 使用 Google Translate 网页版 API（GET 请求，无需认证）
-   * 优势：稳定、免费、支持批量
-   * =================================================================== */
-  const GoogleFreeProvider = {
-    _apiKey: null,
-    _lastFetchTime: 0,
-    _fetchPromise: null,
-
-    async _refreshAuth() {
-      if (this._fetchPromise) return this._fetchPromise;
-      this._fetchPromise = (async () => {
-        try {
-          const resp = await fetch(
-            'https://translate.googleapis.com/_/translate_http/_/js/k=translate_http.tr.en_US.YusFYy3P_ro.O/am=AAg/d=1/exm=el_conf/ed=1/rs=AN8SPfq1Hb8iJRleQqQc8zhdzXmF9E56eQ/m=el_main'
-          );
-          const text = await resp.text();
-          const match = text.match(/['"]x\-goog\-api\-key['"]\s*\:\s*['"](\w{39})['"]/i);
-          if (match && match[1]) {
-            this._apiKey = match[1];
-            this._lastFetchTime = Date.now();
-          }
-        } catch (e) {
-          console.warn('[翻译][Google] 获取 API Key 失败:', e);
-        } finally {
-          this._fetchPromise = null;   // 任何情况都释放，避免异常时永久卡死后续刷新
-        }
-      })();
-      return this._fetchPromise;
-    },
-
-    async _ensureAuth() {
-      const FRESHNESS_MS = 20 * 60 * 1000;
-      if (this._apiKey && (Date.now() - this._lastFetchTime) < FRESHNESS_MS) return;
-      await this._refreshAuth();
-    },
-
-    _mapLang(code) {
-      const map = { 'prs': 'fa-AF' };
-      return map[code] || code;
-    },
-
-    async checkAvailability() {
-      try {
-        const result = await this._translateSingle('Hello', 'en', 'zh');
-        return typeof result === 'string' && result.length > 0;
-      } catch {
-        return false;
-      }
-    },
-
-    async _translateSingle(text, sourceLang, targetLang, signal) {
-      const sl = sourceLang || 'auto';
-      const tl = this._mapLang(targetLang);
-      const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${sl}&tl=${tl}&dt=t&q=${encodeURIComponent(text)}`;
-      
-      const resp = await fetch(url, { signal });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = await resp.json();
-      
-      // 响应格式: [[["translated","original",...], ...], ...]
-      if (Array.isArray(data) && Array.isArray(data[0])) {
-        return data[0].map(item => item[0]).join('');
-      }
-      throw new Error('Google Translate 响应格式异常');
-    },
-
-    async translateTexts(texts, signal) {
-      const sourceLang = currentSourceLang === 'auto' ? 'auto' : this._mapLang(currentSourceLang);
-      const targetLang = this._mapLang(currentTargetLang);
-
-      // 并发限制：Google 免费端点同时最多 4 个请求，避免 429 限流
-      const CONCURRENCY = 4;
-      const results = new Array(texts.length);
-      let cursor = 0;
-
-      async function worker() {
-        while (cursor < texts.length) {
-          const i = cursor++;
-          try {
-            results[i] = await GoogleFreeProvider._translateSingle(texts[i], sourceLang, targetLang, signal);
-          } catch (e) {
-            if (e.message === 'TRANSLATION_ABORTED') throw e;
-            console.warn('[翻译][Google] 单条翻译失败:', e.message);
-            results[i] = '';
-          }
-        }
-      }
-
-      const workers = [];
-      for (let w = 0; w < Math.min(CONCURRENCY, texts.length); w++) {
-        workers.push(worker());
-      }
-      await Promise.all(workers);
-      return results;
-    },
-
-    destroy() {}
-  };
-
-  /* ===================================================================
-   * Microsoft Bing Translator（免费，无需 API Key）
-   *
-   * 端点：api-edge.cognitive.microsofttranslator.com/translate
-   * 认证：Bearer Token（从 edge.microsoft.com/translate/auth 获取，每 8 分钟刷新）
-   * 优势：官方 Edge 浏览器同款、支持批量、免费
-   * =================================================================== */
-  const BingFreeProvider = {
-    _token: null,
-    _lastFetchTime: 0,
-    _fetchPromise: null,
-
-    async _refreshAuth() {
-      if (this._fetchPromise) return this._fetchPromise;
-      this._fetchPromise = (async () => {
-        try {
-          const resp = await fetch('https://edge.microsoft.com/translate/auth');
-          const text = await resp.text();
-          if (text && text.length > 1) {
-            this._token = text;
-            this._lastFetchTime = Date.now();
-          }
-        } catch (e) {
-          console.error('[翻译][Bing] 获取 Token 失败:', e);
-        } finally {
-          this._fetchPromise = null;   // 任何情况都释放，避免异常时永久卡死后续刷新
-        }
-      })();
-      return this._fetchPromise;
-    },
-
-    async _ensureAuth() {
-      const FRESHNESS_MS = 8 * 60 * 1000;
-      if (this._token && (Date.now() - this._lastFetchTime) < FRESHNESS_MS) return;
-      await this._refreshAuth();
-    },
-
-    _mapLang(code) {
-      const map = {
-        'zh': 'zh-Hans',
-        'auto': 'auto-detect',
-        'zh-CN': 'zh-Hans',
-        'zh-TW': 'zh-Hant',
-        'tl': 'fil',
-        'hmn': 'mww',
-        'ku': 'kmr',
-        'ckb': 'ku',
-        'mn': 'mn-Cyrl',
-        'no': 'nb',
-        'lg': 'lug',
-        'sr': 'sr-Cyrl',
-        'mni-Mtei': 'mni',
-        'pt': 'pt-BR'
-      };
-      return map[code] || code;
-    },
-
-    async checkAvailability() {
-      try {
-        await this._ensureAuth();
-        if (!this._token) return false;
-        const resp = await fetch(
-          'https://api-edge.cognitive.microsofttranslator.com/translate?api-version=3.0&to=zh',
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': 'Bearer ' + this._token
-            },
-            body: JSON.stringify([{ text: 'Hello' }])
-          }
-        );
-        return resp.ok;
-      } catch {
-        return false;
-      }
-    },
-
-    async translateTexts(texts, signal) {
-      await this._ensureAuth();
-      if (!this._token) throw new Error('Microsoft Translator 认证失败，无法获取 Token');
-
-      const sourceLang = this._mapLang(currentSourceLang);
-      const targetLang = this._mapLang(currentTargetLang);
-
-      const fromParam = sourceLang !== 'auto-detect' ? `&from=${sourceLang}` : '';
-      const url = `https://api-edge.cognitive.microsofttranslator.com/translate?api-version=3.0${fromParam}&to=${targetLang}`;
-
-      const doFetch = () => fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer ' + this._token
-        },
-        body: JSON.stringify(texts.map(t => ({ text: t }))),
-        signal
-      });
-
-      let resp;
-      try {
-        resp = await doFetch();
-      } catch (e) {
-        if (e.name === 'AbortError') throw new Error('TRANSLATION_ABORTED');
-        throw new Error(`网络请求失败: ${e.message}`);
-      }
-      if (resp.status === 429) {
-        console.warn('[翻译][Bing] 429 限流，1.5s 后重试');
-        await new Promise(r => setTimeout(r, 1500));
-        resp = await doFetch();
-      }
-      if (!resp.ok) {
-        let detail = '';
-        try { detail = (await resp.text()).slice(0, 300); } catch {}
-        throw new Error(`HTTP ${resp.status}: ${detail || resp.statusText}`);
-      }
-      const data = await resp.json();
-      if (!Array.isArray(data)) throw new Error('Microsoft Translator 响应格式异常');
-      return data.map(item => item?.translations?.[0]?.text || '');
-    },
-
-    destroy() {}
   };
 
   /* ===================================================================
@@ -620,8 +398,6 @@
       let result = false;
       if (providerConfig.type === 'offline') result = await OfflineProvider.checkAvailability();
       else if (providerConfig.type === 'openai') result = await OpenAIProvider.checkAvailability(providerConfig);
-      else if (providerConfig.type === 'google') result = await GoogleFreeProvider.checkAvailability();
-      else if (providerConfig.type === 'bing') result = await BingFreeProvider.checkAvailability();
 
       _availabilityCache.set(pid, { result, time: Date.now() });
       return result;
@@ -657,10 +433,6 @@
           missResults = await OfflineProvider.translateTexts(missTexts);
         } else if (providerConfig.type === 'openai') {
           missResults = await OpenAIProvider.translateTexts(missTexts, providerConfig, signal);
-        } else if (providerConfig.type === 'google') {
-          missResults = await GoogleFreeProvider.translateTexts(missTexts, signal);
-        } else if (providerConfig.type === 'bing') {
-          missResults = await BingFreeProvider.translateTexts(missTexts, signal);
         } else {
           throw new Error('未知 provider 类型: ' + providerConfig.type);
         }
@@ -693,15 +465,13 @@
     destroyAll() {
       OfflineProvider.destroy();
       OpenAIProvider.destroy();
-      GoogleFreeProvider.destroy();
-      BingFreeProvider.destroy();
     },
 
     /* 仅用于单元测试：导出内部纯函数，不参与运行时调用链。
-     * 运行时逻辑零变化，仅让 buildBatchPrompt / alignAndFill 等可被直接断言。 */
+     * 让 buildSystemPrompt / mapWithFatalError 等可被直接断言，运行时零影响。 */
     _test: {
-      buildSystemPrompt, buildBatchPrompt, buildSinglePrompt,
-      parseJsonArray, stripCodeFence, cleanSingle, alignAndFill
+      buildSystemPrompt, buildSinglePrompt,
+      stripCodeFence, cleanSingle, mapWithFatalError
     }
   };
 })();

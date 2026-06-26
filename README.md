@@ -1,14 +1,15 @@
 # OmniRead
 
-> 智能网页双语翻译 Chrome 扩展 · 离线优先 · 零依赖 · Manifest V3
+> 智能网页双语翻译 Chrome 扩展 · 离线优先 · 零依赖 · Manifest V3 · v2.2
 
-四种翻译引擎自由切换，支持整页翻译、双语对照、划词翻译。完全离线可用（Gemini Nano），也支持 OpenAI 兼容的云端引擎以获得更快的速度。
+两种翻译引擎自由切换，支持整页翻译、双语对照、划词翻译。完全离线可用（Gemini Nano），也支持 OpenAI 兼容的云端引擎以获得更快的速度。
 
 ---
 
 ## ✨ 特性
 
-- **🔧 四引擎切换** — 离线 Gemini Nano / OpenAI 兼容 / Google 免费 / Bing 免费
+- **🔧 两引擎切换** — 离线 Gemini Nano / OpenAI 兼容
+- **🎯 单条翻译模式** — v2.2 起每条文本独立请求，译文与文本一一对应由代码保证，杜绝批量错位 bug
 - **🌐 整页翻译** — 替换原文 或 双语对照两种显示模式
 - **💬 划词翻译** — 选中文本 → 右键 → 浮窗显示译文（Shadow DOM 隔离，复制/定位）
 - **⚡ 智能缓存** — LRU + 7 天 TTL，重复内容零消耗，命中即跳过模型调用
@@ -56,12 +57,12 @@
 
 ## 🔧 引擎对比
 
-| 引擎 | 认证 | 网络 | 批量 | 速度 | 备注 |
-|------|------|------|------|------|------|
-| 离线 Gemini Nano | 无 | ❌ 离线 | ✅ | 慢 | 默认，隐私优先，session 每 3 批重建 |
-| OpenAI 兼容 | API Key | ✅ | ✅ | 中-快 | 覆盖 DeepSeek/Ollama/硅基流动等 |
-| Google 免费 | 自动 | ✅ | ❌ 串行 | 快 | 调用网页版接口 |
-| Bing 免费 | 自动 | ✅ | ✅ | 快 | Edge 浏览器同款端点 |
+| 引擎 | 认证 | 网络 | 速度 | 备注 |
+|------|------|------|------|------|
+| 离线 Gemini Nano | 无 | ❌ 离线 | 慢 | 默认，隐私优先，session 每 20 条重建 |
+| OpenAI 兼容 | API Key | ✅ | 中-快 | 覆盖 DeepSeek/Ollama/硅基流动等 |
+
+> v2.2 起两种引擎均采用单条翻译模式（每条文本独立请求），由 8 路并发池管理吞吐。
 
 ---
 
@@ -84,14 +85,14 @@ OmniRead/
 ├── manifest.json          扩展清单（MV3）
 ├── background.js          右键菜单 service worker（无状态）
 ├── content.js             DOM 遍历 + 并发池 + observer + 划词浮窗
-├── provider.js            四引擎抽象层（核心）
+├── provider.js            两引擎抽象层 + 单条翻译模式（核心）
 ├── cache.js               LRU + TTL 缓存
 ├── config.js              引擎配置存取
 ├── utils.js               纯函数工具集（可单测）
 ├── popup.html / .js       工具栏弹窗
 ├── options.html / .js     设置页
 ├── icons/                 图标
-├── test/                  单元/集成测试（116 用例）
+├── test/                  单元/集成测试（109 用例）
 ├── dist/                  发布包副本（含用户向 README）
 └── ARCHITECTURE.md        架构文档（面向维护者）
 ```
@@ -106,7 +107,7 @@ OmniRead/
 node --test test/utils.test.js test/cache.test.js test/provider.test.js
 ```
 
-覆盖 116 个用例：纯函数（utils）+ 缓存（cache）+ 引擎调度与缓存联动（provider）。
+覆盖 109 个用例：纯函数（utils）+ 缓存（cache）+ 单条翻译引擎调度与缓存联动（provider）。
 
 ---
 
@@ -118,12 +119,23 @@ node --test test/utils.test.js test/cache.test.js test/provider.test.js
 
 ---
 
+## 📋 v2.2 变更日志
+
+- **单条翻译模式**：废弃批量 JSON 协议，每条文本独立请求。译文与文本一一对应由代码保证，根治批量错位 bug（"显示更多"被填入无关译文）
+- **并发可配置**：默认 8 路并发，设置页可调（1-16）
+- **安全加固**：消息 sender 验证、错误响应体不泄漏到弹窗
+- **DOM 扫描增强**：CSS 截断检测（aria-hidden / overflow+line-clamp / max-height）、失败节点自动重试
+- **文本过滤放宽**：不再跳过纯大写短词（GOD/LOL/AI）和 2 字符文本（Hi/OK），适应社交媒体语境
+- **引擎精简**：移除 Google/Bing 免费引擎，仅保留离线 Gemini Nano + OpenAI 兼容
+- **离线 session**：重建周期 3→20（单条模式下减少频繁重建）
+
+---
+
 ## ⚠️ 注意事项
 
-- **Google / Bing 免费引擎**调用的是网页版逆向接口，稳定性取决于服务端策略，偶尔可能限流或失效。
 - **API Key** 存储在 `chrome.storage.local`（未加密），请注意保管。
 - **离线 Gemini Nano** 在未经中文充分训练的版本上，中文输出质量可能不稳定。
-- 本项目为**个人自用 / 私下分享**，未做商店上架适配（`host_permissions` 较宽，含逆向端点）。
+- 本项目为**个人自用 / 私下分享**，未做商店上架适配。
 
 ---
 

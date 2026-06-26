@@ -23,9 +23,40 @@
    * 文本过滤：判断一段文本是否【应该翻译】。返回 false = 跳过。
    * 原则：代码/数据/标识符类不译，只译自然语言。
    * =================================================================== */
-   function shouldTranslate(text, sourceLang) {
+   /* Unicode 脚本分析：快速判断文本的主要字符集占比。
+   * 用于语言预检测——如果文本主要字符已是目标语言，跳过翻译省 token。
+   * 纯函数，可单测。 */
+  function getScriptRatio(text) {
+    const t = text || '';
+    const len = t.length || 1;
+    let cjk = 0, kana = 0, hangul = 0, latin = 0;
+    for (const ch of t) {
+      const cp = ch.codePointAt(0);
+      if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) ||
+          (cp >= 0x20000 && cp <= 0x2A6DF) || (cp >= 0xF900 && cp <= 0xFAFF)) cjk++;
+      else if ((cp >= 0x3040 && cp <= 0x309F) || (cp >= 0x30A0 && cp <= 0x30FF)) kana++;
+      else if (cp >= 0xAC00 && cp <= 0xD7AF) hangul++;
+      else if ((cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A)) latin++;
+    }
+    return { cjk: cjk / len, kana: kana / len, hangul: hangul / len, latin: latin / len };
+  }
+
+  function shouldTranslate(text, sourceLang, targetLang) {
     const t = (text == null ? '' : String(text)).trim();
-    if (t.length <= 2) return false;
+    if (t.length <= 1) return false;     // 仅跳过空/单字符；"Hi"、"OK"、"GM" 等 2 字符值得翻译
+
+    // 0. 目标语言预判：如果文本主要字符已是目标语言，直接跳过（省 token）
+    if (targetLang) {
+      const r = getScriptRatio(t);
+      if (targetLang === 'zh' && r.cjk > 0.6) return false;
+      if (targetLang === 'en' && r.latin > 0.7 && r.cjk < 0.1) return false;
+      if (targetLang === 'ja' && r.kana > 0.3) return false;
+      if (targetLang === 'ko' && r.hangul > 0.3) return false;
+    }
+
+    // 1. 常见 UI 按钮文本（展开/折叠类）：不翻译
+    const SKIP_UI_PATTERNS = /^(显示更多|收起|展开|Show more|Show less|See more|Read more|Collapse|Expand|View more|Load more|查看全部|查看更多|加载更多)$/i;
+    if (SKIP_UI_PATTERNS.test(t)) return false;
 
     // 1. 语言/符号类
     if (sourceLang !== 'zh' && sourceLang !== 'auto') {
@@ -50,11 +81,8 @@
     if (/^[$€£¥]?\s*[\d,]+(\.\d+)?\s*[%]?$/.test(t)) return false;    // 纯金额/百分比
     if (/^[$€£¥]?\s*[\d,]+(\.\d+)?\s+[A-Z]{2,6}$/.test(t)) return false; // 数字 + 代币
 
-    // 5. 代币/股票代码：纯大写 2~6 位
-    if (/^[A-Z]{2,6}$/.test(t)) return false;
-
-    // 6. 全大写常量（带下划线/数字，≥3 字符）
-    if (/^[A-Z][A-Z0-9_]{2,23}$/.test(t)) return false;
+    // 5. 不再过滤纯大写短词（如 GOD/WOW/LOL/GM/AI）——社交媒体语境下是正常内容。
+    //    代币符号（ETH/USDC）在规则 4（数字+代币组合）已覆盖主要场景。
 
     return true;
   }
@@ -77,6 +105,7 @@
    * parseJsonArray 抛的是 JSON.parse 的 "Unexpected token..." 之类。 */
   function isRecoverableError(err) {
     const m = (err?.message || '');
+    if (m === 'TRANSLATION_ABORTED') return false;   // 用户取消/页面卸载：不可恢复，直接上抛，不重试
     if (m.startsWith('HTTP ')) return false;
     if (m.startsWith('网络请求失败')) return false;
     if (m.startsWith('响应非 JSON')) return false;
@@ -129,8 +158,6 @@
     if (!p.id || typeof p.id !== 'string') return '缺少 id';
     if (!p.name || typeof p.name !== 'string') return '缺少 name';
     if (p.type === 'offline') return null;
-    if (p.type === 'google') return null;
-    if (p.type === 'bing') return null;
     if (p.type === 'openai') {
       if (!p.baseURL || typeof p.baseURL !== 'string') return 'OpenAI provider 缺少 baseURL';
       if (!p.model || typeof p.model !== 'string') return 'OpenAI provider 缺少 model';
@@ -150,9 +177,7 @@
       return true;
     });
     const builtins = [
-      { id: OFFLINE_PROVIDER_ID, type: 'offline', name: '离线 (Gemini Nano)', enabled: true },
-      { id: 'google-free', type: 'google', name: 'Google Translate (免费)', enabled: true },
-      { id: 'bing-free', type: 'bing', name: 'Microsoft Bing (免费)', enabled: true }
+      { id: OFFLINE_PROVIDER_ID, type: 'offline', name: '离线 (Gemini Nano)', enabled: true }
     ];
     for (const builtin of builtins) {
       if (!providers.some(p => p.id === builtin.id)) {
@@ -168,6 +193,7 @@
 
   return {
     shouldTranslate,
+    getScriptRatio,
     normalizeBaseURL,
     isRecoverableError,
     isFatalModelError,

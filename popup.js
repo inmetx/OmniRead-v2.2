@@ -60,7 +60,7 @@ async function loadEngine() {
     cfg.providers.forEach(p => {
       const opt = document.createElement('option');
       opt.value = p.id;
-      opt.textContent = p.name + (p.type === 'offline' || p.type === 'google' || p.type === 'bing' ? '' : ` (${p.model || 'openai'})`);
+      opt.textContent = p.name + (p.type === 'offline' ? '' : ` (${p.model || 'openai'})`);
       elEngine.appendChild(opt);
     });
     elEngine.value = cfg.activeProviderId;
@@ -156,7 +156,8 @@ elModeToggle.addEventListener('click', async () => {
 });
 
 /* ---------------- 监听 content 主动上报 ---------------- */
-chrome.runtime.onMessage.addListener((msg) => {
+chrome.runtime.onMessage.addListener((msg, sender) => {
+  if (sender.id !== chrome.runtime.id) return;   // 仅响应本扩展消息
   if (!msg || msg.from !== 'content' || msg.action !== 'notify') return;
   if (msg.type === 'error') showError(msg.message);
   if (msg.type === 'warn')  showWarn(msg.message);

@@ -1,19 +1,14 @@
 {
   "manifest_version": 3,
   "name": "OmniRead",
-  "version": "2.1",
-  "description": "智能网页翻译：支持离线 Gemini Nano、OpenAI/DeepSeek/Ollama 兼容、Google Translate、Microsoft Bing，四种引擎自由切换",
+  "version": "2.2",
+  "description": "智能网页翻译：支持离线 Gemini Nano、OpenAI/DeepSeek/Ollama 兼容，两种引擎自由切换",
   "permissions": [
     "activeTab",
     "storage",
     "contextMenus"
   ],
-  "host_permissions": [
-    "https://translate-pa.googleapis.com/*",
-    "https://translate.googleapis.com/*",
-    "https://api-edge.cognitive.microsofttranslator.com/*",
-    "https://edge.microsoft.com/*"
-  ],
+  "host_permissions": [],
   "icons": {
     "16": "icons/16.png",
     "32": "icons/32.png",

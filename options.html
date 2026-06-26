@@ -34,8 +34,6 @@
     }
     .badge--offline { background: #e0e7ff; color: #3730a3; }
     .badge--openai  { background: #dcfce7; color: #166534; }
-    .badge--google  { background: #fef3c7; color: #92400e; }
-    .badge--bing    { background: #e0f2fe; color: #075985; }
     .badge--default { background: #fef3c7; color: #92400e; margin-left: 6px; }
 
     button {
@@ -113,6 +111,20 @@
         <span class="hint" style="display:inline;">命中缓存时不调用模型，节省 token 与时间。</span>
       </div>
       <button class="danger" id="clearCacheBtn">清除全部缓存</button>
+    </div>
+
+    <div class="card">
+      <h2>性能（云端引擎）</h2>
+      <div class="field">
+        <label>并发请求数（同时处理的翻译条数，v2.2 起已改为单条模式）</label>
+        <input id="concurrencyInput" type="number" min="1" max="16" step="1" style="font-family:ui-monospace,monospace;">
+      </div>
+      <div class="hint" style="margin-bottom:10px;">仅影响云端引擎（OpenAI / DeepSeek 等），离线引擎始终串行。并发越高翻译越快，但过高可能触发 API 限流（429）。v2.2 起每条文本独立请求，不再有批次概念。</div>
+      <div style="display:flex;gap:8px;">
+        <button class="primary" id="savePerfBtn">保存</button>
+        <button id="resetPerfBtn">恢复默认</button>
+      </div>
+      <div id="perfMsg" style="font-size:12px;margin-top:8px;min-height:16px;"></div>
     </div>
 
     <div class="card">
